@@ -19,6 +19,8 @@
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/thread_act.h>
+#include <mach/thread_policy.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #if __has_include(<new>)
@@ -951,6 +953,11 @@ void Sm8750Bluetooth::stop(IOService *provider)
 void Sm8750Bluetooth::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "sm8750-bt");
+  // HCI UART work runs on a normal workqueue in Linux (hci_ldisc.c); do not inherit fixed kernel priority.
+  thread_extended_policy_data_t policy = {TRUE};
+  const kern_return_t rc = thread_policy_set(current_thread(), THREAD_EXTENDED_POLICY,
+                                             reinterpret_cast<thread_policy_t>(&policy), THREAD_EXTENDED_POLICY_COUNT);
+  if (rc != KERN_SUCCESS) note("H4 worker timeshare policy failed: %#x", rc);
   static_cast<Sm8750Bluetooth *>(self)->run();
 }
 
