@@ -196,11 +196,96 @@ test_tight_and_degenerate_bounds(void)
 	    UINT64_MAX, kPage4K) == UINT64_MAX);
 }
 
+static void
+test_dedicated_budget(void)
+{
+	const uint64_t guards = 513 * kPage4K;
+	const uint64_t fixed = kSegBuf + kSegAlloc4K + 2 * kPage4K;
+	/* Vary the entire supported native / guest budget range and both guard ends. */
+	for (uint64_t memory = 4; memory <= 28; memory += 4) {
+		uint32_t want = stock_macos_segments(GiB(memory), kSegAlloc4K);
+		for (uint64_t gap = 1; gap <= 64; gap++) {
+			uint64_t budget = GiB(gap) - guards;
+			uint32_t n = vm_compressor_kva_cap_segments_to_budget(budget,
+			    want, kSegAlloc4K, kEntrySize, fixed, kPage4K);
+			assert(n > 0 && n <= want);
+			uint64_t used = vm_compressor_kva_total_size(n, kSegAlloc4K,
+			    kEntrySize, fixed, kPage4K);
+			assert(used <= budget);
+			assert(n == want || vm_compressor_kva_total_size(n + 1,
+			    kSegAlloc4K, kEntrySize, fixed, kPage4K) > budget);
+			assert(vm_compressor_kva_cap_segments(2 * budget, want,
+			    kSegAlloc4K, kEntrySize, fixed, kPage4K) == n);
+		}
+	}
+	const uint64_t exact = vm_compressor_kva_total_size(12345, kSegAlloc4K,
+	    kEntrySize, fixed, kPage4K);
+	assert(vm_compressor_kva_cap_segments_to_budget(exact, 12346,
+	    kSegAlloc4K, kEntrySize, fixed, kPage4K) == 12345);
+	assert(vm_compressor_kva_cap_segments_to_budget(exact - 1, 12346,
+	    kSegAlloc4K, kEntrySize, fixed, kPage4K) == 12344);
+	assert(vm_compressor_kva_cap_segments_to_budget(fixed - 1, 12346,
+	    kSegAlloc4K, kEntrySize, fixed, kPage4K) == 0);
+	assert(vm_compressor_kva_cap_segments_to_budget(UINT64_MAX, UINT32_MAX,
+	    UINT32_MAX, UINT32_MAX, UINT64_MAX, kPage4K) == 0);
+}
+
+static void
+test_segment_buffer(void)
+{
+	/* vm_compressor_xnu.h C_SEG_OFFSET_BITS and vm_compressor_internal.h offset units. */
+	const uint64_t span = (1ULL << 16) * sizeof(int32_t);
+	assert(vm_compressor_kva_valid_segment_buffer(KiB(64), kPage4K, span));
+	assert(vm_compressor_kva_valid_segment_buffer(KiB(256), kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(KiB(260), kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(KiB(512), kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(MiB(16), kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(UINT32_MAX, kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(KiB(64) - 1, kPage4K, span));
+	assert(!vm_compressor_kva_valid_segment_buffer(0, kPage4K, span));
+}
+
+static void
+test_segment_ids(void)
+{
+	for (unsigned int bits = 21; bits <= 22; bits++) {
+		uint32_t reserved = (1U << bits) - 1;
+		assert(vm_compressor_kva_segment_id_cap(reserved - 1, reserved, false) == reserved - 1);
+		assert(vm_compressor_kva_segment_id_cap(reserved, reserved, false) == reserved - 1);
+		assert(vm_compressor_kva_segment_id_cap(UINT64_MAX, reserved, false) == reserved - 1);
+		assert(vm_compressor_kva_segment_id_cap(reserved - 1, reserved, true) == reserved - 1);
+		assert(vm_compressor_kva_segment_id_cap(reserved, reserved, true) == 0);
+		assert(vm_compressor_kva_segment_id_cap(reserved + 1, reserved, true) == 0);
+	}
+}
+
+static void
+test_fitted_page_limit(void)
+{
+	/* Default 64 KiB buffers, 46 GiB window, both guards reserved. */
+	uint32_t request = stock_macos_segments(16384991232ULL, kSegAlloc4K);
+	uint32_t fitted = vm_compressor_kva_cap_segments_to_budget(GiB(46) - 513 * kPage4K,
+	    request, kSegAlloc4K, kEntrySize, kSegBuf, kPage4K);
+	assert(request == 941233 && fitted == 709218);
+	assert(vm_compressor_kva_page_limit(request, 16, 300) == 0);
+	assert(vm_compressor_kva_page_limit(fitted, 16, 2) == 22694976);
+	assert(vm_compressor_kva_page_limit(fitted, 16, 300) == 3404246400U);
+	assert(vm_compressor_kva_page_limit(fitted, 16, 378) == 4289350464U);
+	assert(vm_compressor_kva_page_limit(fitted, 16, 379) == 0);
+	assert(vm_compressor_kva_page_limit(UINT32_MAX, UINT32_MAX, UINT32_MAX) == 0);
+	assert(vm_compressor_kva_page_limit(fitted, 16, 0) == 0);
+	assert(vm_compressor_kva_page_limit(0, 16, 2) == 0);
+}
+
 int
 main(void)
 {
 	test_4k_arm64_matrix();
 	test_large_va_passthrough();
 	test_tight_and_degenerate_bounds();
+	test_dedicated_budget();
+	test_segment_buffer();
+	test_segment_ids();
+	test_fitted_page_limit();
 	return 0;
 }

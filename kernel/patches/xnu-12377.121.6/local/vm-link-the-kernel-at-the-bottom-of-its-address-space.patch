@@ -116,7 +116,7 @@ index b249373..b028253 100644
  #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
  	return ret;
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 0f306d5..3286445 100644
+index 0f306d5..af7ed65 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -42,6 +42,7 @@ extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link
@@ -141,7 +141,71 @@ index 0f306d5..3286445 100644
   */
  #define ARM_VM_OUTSIDE_RANGES 128
  SECURITY_READ_ONLY_LATE(pmap_paddr_t)                   arm_vm_outside_base;
-@@ -2169,7 +2167,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2131,6 +2129,20 @@ arm_vm_prot_finalize(boot_args * args __unused)
+  *
+  */
+ 
++#if defined(XNU_VM_GUEST)
++_Static_assert(T1SZ_BOOT == 25 && ARM_PGBYTES == 4096 &&
++    TTE_PGENTRIES == 512, "compressor window requires 39-bit/4KiB TTBR1");
++#if defined(ARM_LARGE_MEMORY) || CONFIG_SPTM || XNU_MONITOR || HAS_MTE || defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
++#error Unsupported compressor window page table configuration
++#endif
++
++/* Capture only the L2 tables established by init_ptpages at boot. */
++static SECURITY_READ_ONLY_LATE(tt_entry_t) compressor_boot_l2[
++    (LOW_GLOBAL_BASE_ADDRESS - VM_MIN_KERNEL_ADDRESS) / ARM_TT_L1_SIZE];
++static SECURITY_READ_ONLY_LATE(vm_map_address_t) compressor_boot_end;
++
++#endif
++
+ static void
+ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool static_map, uint64_t table_attrs)
+ {
+@@ -2145,6 +2157,13 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 			ptpage_vaddr = alloc_ptpage(static_map);
+ 			*l1_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
+ 			bzero((void *)ptpage_vaddr, ARM_PGBYTES);
++#if defined(XNU_VM_GUEST)
++			if (start >= VM_MIN_KERNEL_ADDRESS && start < LOW_GLOBAL_BASE_ADDRESS &&
++			    table_attrs == (ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA))) {
++				compressor_boot_l2[(start - VM_MIN_KERNEL_ADDRESS) / ARM_TT_L1_SIZE] =
++				    *l1_tte;
++			}
++#endif
+ 		}
+ 
+ 		if ((start + ARM_TT_L1_SIZE) < start) {
+@@ -2157,6 +2176,28 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 	}
+ }
+ 
++#if defined(XNU_VM_GUEST)
++static const uint64_t *
++compressor_l2_table(uint64_t pa, void *unused)
++{
++	(void)unused;
++	return (const uint64_t *)phystokv(pa);
++}
++
++bool
++arm_vm_compressor_window(vm_map_address_t cursor, vm_map_address_t *lo,
++    vm_map_address_t *hi)
++{
++	const uint64_t attrs = ARM_TTE_TYPE_TABLE | ARM_TTE_VALID |
++	    ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA);
++	return arm_vm_compressor_suffix(VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS,
++	    cursor, compressor_boot_end, arm_vm_outside_va, ARM_TT_L1_SIZE,
++	    TTE_PGENTRIES, cpu_tte, compressor_boot_l2, ARM_TTE_TABLE_MASK,
++	    ARM_TTE_TYPE_TABLE | ARM_TTE_VALID, attrs, compressor_l2_table, NULL,
++	    lo, hi);
++}
++#endif /* XNU_VM_GUEST */
++
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
+ 
+@@ -2169,7 +2210,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	tt_entry_t       *cpu_l2_tte;
  	pmap_paddr_t     boot_ttep;
  	tt_entry_t       *boot_tte;
@@ -149,7 +213,7 @@ index 0f306d5..3286445 100644
  	vm_offset_t      ptpage_vaddr;
  	vm_map_address_t dynamic_memory_begin;
  
-@@ -2245,20 +2242,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2245,20 +2285,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
  	arm_vm_outside_init();
@@ -172,7 +236,7 @@ index 0f306d5..3286445 100644
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -2279,7 +2264,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2279,7 +2307,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
      iofilter_stacks_end = (void*)dynamic_memory_begin;
  #endif
  #endif
@@ -185,7 +249,7 @@ index 0f306d5..3286445 100644
  		panic("Unsupported memory configuration %lx", mem_size);
  	}
  
-@@ -2503,18 +2493,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2503,18 +2536,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	arm_vm_prot_init(args);
  	port_crumb = 36;
  
@@ -204,7 +268,7 @@ index 0f306d5..3286445 100644
  	/*
  	 * Initialize l2 page table pages :
  	 *   cover this address range:
-@@ -2535,6 +2513,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2535,6 +2556,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	port_crumb = 37;
  #endif
  
@@ -223,7 +287,7 @@ index 0f306d5..3286445 100644
  #if KASAN
  	/* record the extent of the physmap */
  	physmap_vbase = physmap_base;
-@@ -2661,17 +2651,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2661,17 +2694,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	disable_preemption();
  
  	/*
@@ -240,15 +304,18 @@ index 0f306d5..3286445 100644
 -	va_l1_end += round_page(args->Video.v_height * args->Video.v_rowBytes);
 -	va_l1_end = (va_l1_end + 0x00000000007FFFFFULL) & 0xFFFFFFFFFF800000ULL;
 +	va_l1_end = arm_vm_boot_end(va_l1, mem_size, framebuffer);
++#if defined(XNU_VM_GUEST)
++	compressor_boot_end = va_l1_end;
++#endif
  
  	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
  
 diff --git a/osfmk/arm64/arm_vm_layout.h b/osfmk/arm64/arm_vm_layout.h
 new file mode 100644
-index 0000000..2497beb
+index 0000000..5c4dd75
 --- /dev/null
 +++ b/osfmk/arm64/arm_vm_layout.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,100 @@
 +/* SPDX-License-Identifier: APSL-2.0 */
 +/*
 + * The kernel's address space without ARM_LARGE_MEMORY and without a locked-down text region, from the bottom up:
@@ -261,14 +328,15 @@ index 0000000..2497beb
 + *                              the heap: all the kernel map hands out
 + *   VREGION1_START             the CPU windows
 + *
-+ * The heap begins where the compressor's packed pointers count from (C_SLOT_PACKED_PTR_BASE), so what grows with the
-+ * memory lies below it and takes nothing from the zones, the compressor and kmem. Plain inline C: host tests compile
-+ * the same arithmetic.
++ * The heap begins where the compressor's packed pointers count from (C_SLOT_PACKED_PTR_BASE). The compressor's raw
++ * segment table, buffers and reclaim scratch use a verified contiguous suffix below the low globals, without moving
++ * packed-pointer objects from the heap. Plain inline C: host tests compile the same arithmetic and descriptor checks.
 + */
 +#ifndef _ARM64_ARM_VM_LAYOUT_H_
 +#define _ARM64_ARM_VM_LAYOUT_H_
 +
 +#include <stdint.h>
++#include <stdbool.h>
 +
 +/*
 + * The end of the addresses the boot maps before there is a kernel map, which get their L3 tables up front: 2 MiB, the
@@ -287,6 +355,64 @@ index 0000000..2497beb
 +arm_vm_outside_start(uint64_t low_globals, uint64_t length, uint64_t l1_size)
 +{
 +	return low_globals - ((length + l1_size - 1) & ~(l1_size - 1));
++}
++
++/* Find one complete, empty L1-aligned suffix bounded by the boot cursor and
++ * outside aperture. Read the L2 only after verifying exact boot ownership,
++ * attributes and absence of any other valid root alias. */
++typedef const uint64_t *(*arm_vm_l2_read_t)(uint64_t pa, void *ctx);
++static inline bool
++arm_vm_compressor_suffix(uint64_t min, uint64_t low_globals, uint64_t cursor,
++    uint64_t boot_end, uint64_t outside, uint64_t l1_size, unsigned int entries,
++    const uint64_t *root, const uint64_t *saved, uint64_t pa_mask,
++    uint64_t valid_table, uint64_t attrs, arm_vm_l2_read_t read_l2, void *ctx,
++    uint64_t *lo, uint64_t *hi)
++{
++	uint64_t floor = cursor > boot_end ? cursor : boot_end;
++	if (floor < min || outside > low_globals || floor >= outside ||
++	    (outside & (l1_size - 1))) {
++		return false;
++	}
++	floor = (floor + l1_size - 1) & ~(l1_size - 1);
++	uint64_t begin = outside;
++	while (begin > floor) {
++		uint64_t va = begin - l1_size;
++		unsigned int i = (unsigned int)((va / l1_size) % entries);
++		uint64_t tte = root[i];
++		uint64_t pa = tte & pa_mask;
++		if (!pa || (tte & ~pa_mask) != attrs ||
++		    tte != saved[(va - min) / l1_size]) {
++			break;
++		}
++		bool empty = true;
++		for (unsigned int j = 0; j < entries; j++) {
++			if (j != i && (root[j] & valid_table) == valid_table &&
++			    (root[j] & pa_mask) == pa) {
++				empty = false;
++				break;
++			}
++		}
++		if (!empty) {
++			break;
++		}
++		const uint64_t *l2 = read_l2(pa, ctx);
++		if (!l2) {
++			break;
++		}
++		for (unsigned int j = 0; j < entries; j++) {
++			if (l2[j] != 0) {
++				empty = false;
++				break;
++			}
++		}
++		if (!empty) {
++			break;
++		}
++		begin = va;
++	}
++	*lo = begin;
++	*hi = outside;
++	return begin < outside;
 +}
 +
 +#endif /* _ARM64_ARM_VM_LAYOUT_H_ */
@@ -308,3 +434,69 @@ index 5d37f9c..d0b7cc2 100644
   * | 0xffff_ffe0_0000_0000 | -128GB |    0GB | VM_MIN_KERNEL_ADDRESS  | <= H8
   * +-----------------------+--------+--------+------------------------+
   * | 0xffff_ffdc_0000_0000 | -144GB |    0GB | VM_MIN_KERNEL_ADDRESS  | >= H9
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3385,6 +3385,32 @@
+ 	}
+ }
+ STARTUP(KMEM, STARTUP_RANK_THIRD, kmem_range_init);
++
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++/* Before any replacement, check the exact objectless placeholder under the
++ * map/entry locks. Inactive mode needs no pmap removal or new VM entries. */
++void
++vm_compressor_check_reservation(bool seal)
++{
++	vm_map_ilk_lock(kernel_map);
++	vm_map_entry_t e = vm_map_lookup(kernel_map, compressor_kva_window.min_address);
++	if (!e || VME_IS_SENTINEL(e) || !vm_entry_try_lock_exclusive(e)) {
++		panic("compressor window: reservation missing or locked");
++	}
++	if (e->vme_start != compressor_kva_window.min_address ||
++	    e->vme_end != compressor_kva_window.max_address ||
++	    e->is_sub_map || VME_OBJECT(e) != VM_OBJECT_NULL || e->vme_permanent ||
++	    e->vme_atomic || e->wired_count || e->protection != VM_PROT_NONE ||
++	    e->max_protection != VM_PROT_NONE) {
++		panic("compressor window: reservation changed");
++	}
++	if (seal) {
++		e->vme_permanent = true;
++	}
++	vm_entry_unlock_exclusive(kernel_map, e);
++	vm_map_ilk_unlock(kernel_map);
++}
++#endif
+ 
+ /*
+  *	kmem_init:
+@@ -3425,6 +3451,29 @@
+ 		kern_return_t kr;
+ 
+ 		while (pmap_virtual_region(region_select, &region_start, &region_size)) {
++#if defined(XNU_VM_GUEST)
++			if (region_select == 0) {
++				extern vm_offset_t virtual_space_start;
++				vm_map_address_t lo, hi;
++				if (arm_vm_compressor_window(MAX(start, virtual_space_start), &lo, &hi) &&
++				    lo > region_start && hi < region_start + region_size) {
++					compressor_kva_window = (struct mach_vm_range){ lo, hi };
++					vm_map_address_t bounds[] = { region_start, lo, hi, region_start + region_size };
++					for (unsigned int i = 0; i < 3; i++) {
++						map_addr = bounds[i];
++						kr = vm_map_enter(kernel_map, &map_addr, bounds[i + 1] - bounds[i],
++						    0, VM_MAP_KERNEL_FLAGS_FIXED(.vmf_permanent = i != 1,
++						    .vmkf_no_soft_limit = true), VM_OBJECT_NULL, 0, FALSE,
++						    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_DEFAULT);
++						if (kr != KERN_SUCCESS || map_addr != bounds[i]) {
++							panic("compressor window: root reservation failed %d", kr);
++						}
++					}
++					region_select++;
++					continue;
++				}
++			}
++#endif
+ 			map_addr = region_start;
+ 			kr = vm_map_enter(kernel_map, &map_addr,
+ 			    vm_map_round_page(region_size,

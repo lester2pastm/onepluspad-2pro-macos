@@ -14,30 +14,142 @@ kernel of 4 KiB pages:
 
 Both are scaled by four.
 
-The number of swap files is macOS's 100 again. The compressor's address space
-would be four times the memory, more than the kernel's map has left, so
-kmem_add_extra_claims() sizes it from what remains after every other claim: at
-most half, the other half staying with kmem. An explicit vm_compression_limit
-still comes first.
+The number of swap files is macOS's 100 again. On the small arm64 port,
+size the compressor once after mode selection and memory adoption, in the
+verified dedicated window. Only the ordinary heap path splits remaining VA
+with kmem. Do not publish limits computed from an unfitted request.
 
 Co-Authored-By: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -2201,6 +2201,10 @@
+ void
+ panic_display_compressor_stats(void)
+ {
++	/* No percentages before compressor sizing or when it is disabled. */
++	if (!c_segments_limit || !c_segment_pages_compressed_limit) {
++		return;
++	}
+ 	int isswaplow = vm_swap_low_on_space();
+ #if CONFIG_FREEZE
+ 	uint32_t incore_seg_count;
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
-index 5666b8b..c2f712b 100644
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -75,6 +75,7 @@
+@@ -75,6 +75,13 @@
  #endif /* HAS_MTE */
  
  #include <IOKit/IOHibernatePrivate.h>
 +#include "vm_compressor_kva_policy.h"
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++#include <kern/misc_protos.h>
++#if CONFIG_JETSAM || CONFIG_FREEZE || defined(ARM_LARGE_MEMORY) || !XNU_TARGET_OS_OSX
++#error Unsupported dedicated compressor configuration
++#endif
++#endif
  
  /*
   * The segment buffer size is a tradeoff.
-@@ -968,6 +969,51 @@ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+@@ -580,6 +587,9 @@
+ bool
+ vm_compressor_out_of_space(void)
+ {
++	if (!VM_CONFIG_COMPRESSOR_IS_PRESENT) {
++		return false;
++	}
+ #if CONFIG_FREEZE
+ 	uint64_t incore_seg_count;
+ 	uint32_t incore_compressed_pages;
+@@ -716,6 +726,12 @@
+ 
+ static vm_map_size_t compressor_size;
+ static SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_range;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_kva_window;
++static SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_usable_range;
++#define COMPRESSOR_KVA_FUZZ_MASK 0x1ffULL /* kmem_fuzz_start: 9 bits */
++#define COMPRESSOR_KVA_GUARD_PAGES (COMPRESSOR_KVA_FUZZ_MASK + 2)
++#endif
+ vm_map_t compressor_map;
+ uint64_t compressor_pool_max_size;
+ uint64_t compressor_pool_size;
+@@ -822,6 +838,12 @@
+ 	}
+ 
+ 	vm_compressor_swap_init_swap_file_limit();
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	if (!vm_compressor_kva_valid_segment_buffer(c_seg_bufsize, PAGE_SIZE,
++	    C_SEG_OFFSET_TO_BYTES(1U << C_SEG_OFFSET_BITS))) {
++		panic("compressor window: invalid segment buffer size");
++	}
++#endif
+ 	if (vm_compression_limit) {
+ 		compressor_pool_size = ptoa_64(vm_compression_limit);
+ 	}
+@@ -900,7 +922,31 @@
+ 	c_seg_allocsize = c_seg_bufsize;
+ #endif /* !defined(__x86_64__) */
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	uint64_t requested = compressor_pool_size / c_seg_allocsize;
++	uint32_t encodable = vm_compressor_kva_segment_id_cap(requested,
++	    C_SV_CSEG_ID, vm_compression_limit != 0);
++	uint64_t budget = compressor_kva_window.max_address - compressor_kva_window.min_address;
++	const uint64_t guard_budget = COMPRESSOR_KVA_GUARD_PAGES * PAGE_SIZE;
++	uint64_t fixed_overhead = c_seg_bufsize;
++#if RECORD_THE_COMPRESSED_DATA
++	fixed_overhead += (uint64_t)c_seg_allocsize + 2ULL * PAGE_SIZE;
++#endif
++	if (budget <= guard_budget) {
++		panic("compressor window: no room for guard pages");
++	}
++	c_segments_limit = vm_compressor_kva_cap_segments_to_budget(budget - guard_budget,
++	    encodable, c_seg_allocsize, (uint32_t)sizeof(union c_segu), fixed_overhead,
++	    VM_MAP_PAGE_SIZE(kernel_map));
++	if (!c_segments_limit || (vm_compression_limit && c_segments_limit != requested)) {
++		panic("compressor window: invalid segment count or insufficient VA");
++	}
++	if (c_segments_limit != requested) {
++		compressor_pool_size = (uint64_t)c_segments_limit * c_seg_allocsize;
++	}
++#else
+ 	c_segments_limit = (uint32_t)(compressor_pool_size / (vm_size_t)(c_seg_allocsize));
++#endif
+ 	tmp_slot_ptr.s_cseg = c_segments_limit;
+ 	/* Panic on internal configs*/
+ 	assertf((tmp_slot_ptr.s_cseg == c_segments_limit), "vm_compressor_init: overflowed s_cseg field in c_slot_mapping with c_segno: %d", c_segments_limit);
+@@ -914,7 +960,16 @@
+ 	c_segments_nearing_limit = (uint32_t)(((uint64_t)c_segments_limit * 98ULL) / 100ULL);
+ 
+ 	/* an upper limit on how many input pages the compressor can hold */
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	/* Validate the final dedicated count, not the uncapped policy request. */
++	c_segment_pages_compressed_limit = vm_compressor_kva_page_limit(c_segments_limit,
++	    c_seg_bufsize / PAGE_SIZE, compressor_pool_multiplier);
++	if (!c_segment_pages_compressed_limit || max_mem / PAGE_SIZE > UINT32_MAX) {
++		panic("compressor window: logical page limits overflow");
++	}
++#else
+ 	c_segment_pages_compressed_limit = (c_segments_limit * (c_seg_bufsize / PAGE_SIZE) * compressor_pool_multiplier);
++#endif
+ 
+ 	if (c_segment_pages_compressed_limit < (uint32_t)(max_mem / PAGE_SIZE)) {
+ #if defined(XNU_TARGET_OS_WATCH)
+@@ -962,11 +1017,93 @@
+ 	compressor_size += c_compressed_record_sbuf_size;
+ #endif /* RECORD_THE_COMPRESSED_DATA */
+ }
++
++#if !(defined(XNU_VM_GUEST) && defined(__arm64__))
+ STARTUP(KMEM, STARTUP_RANK_FIRST, vm_compressor_set_size);
+ 
+ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
  	return compressor_size;
  });
- 
++#endif
++
 +vm_map_size_t
 +vm_compressor_fit_kva(vm_map_size_t avail_va)
 +{
@@ -83,9 +195,76 @@ index 5666b8b..c2f712b 100644
 +	return compressor_size;
 +}
 +
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++/* Adoption is EARLY_BOOT MIDDLE; use final max_mem and freeze all range
++ * metadata before machine_lockdown. */
++static void
++vm_compressor_finish_window(void)
++{
++	if (!VM_CONFIG_COMPRESSOR_IS_PRESENT) {
++		if (compressor_kva_window.min_address) {
++			vm_compressor_check_reservation(true);
++		}
++		return;
++	}
++	extern vm_offset_t virtual_space_start;
++	vm_map_address_t lo, hi;
++	if (!compressor_kva_window.min_address ||
++	    !arm_vm_compressor_window(virtual_space_start, &lo, &hi) ||
++	    lo != compressor_kva_window.min_address || hi != compressor_kva_window.max_address) {
++		panic("compressor window: no verified dedicated VA");
++	}
++	vm_compressor_check_reservation(false);
++	vm_compressor_set_size();
++	compressor_range = compressor_kva_window;
++	compressor_usable_range.min_address = compressor_range.min_address +
++	    ((early_random() & COMPRESSOR_KVA_FUZZ_MASK) + 1) * PAGE_SIZE;
++	compressor_usable_range.max_address =
++	    compressor_usable_range.min_address + compressor_size;
++	if (compressor_usable_range.max_address >
++	    compressor_range.max_address - PAGE_SIZE) {
++		panic("compressor window: insufficient guard");
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, vm_compressor_finish_window);
++#endif
+ 
  bool
  osenvironment_is_diagnostics(void)
- {
+@@ -1124,10 +1261,32 @@
+ 	c_free_segno_head = -1;
+ 	c_segments_available = 0;
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	vm_compressor_check_reservation(false);
++	vm_map_size_t submap_size = compressor_range.max_address - compressor_range.min_address;
++#else
++	vm_map_size_t submap_size = compressor_size;
++#endif
+ 	compressor_map = kmem_suballoc(kernel_map, &compressor_range.min_address,
+-	    compressor_size, VM_MAP_CREATE_NEVER_FAULTS,
++	    submap_size, VM_MAP_CREATE_NEVER_FAULTS,
+ 	    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, KMS_NOFAIL | KMS_NOSOFTLIMIT,
+ 	    VM_KERN_MEMORY_COMPRESSOR).kmr_submap;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	vm_map_address_t bounds[] = { compressor_range.min_address,
++	    compressor_usable_range.min_address, compressor_usable_range.max_address,
++	    compressor_range.max_address };
++	for (unsigned int i = 0; i < 3; i += 2) {
++		vm_map_address_t addr = bounds[i];
++		kern_return_t kr = vm_map_enter(compressor_map, &addr,
++		    bounds[i + 1] - addr, 0,
++		    VM_MAP_KERNEL_FLAGS_FIXED_PERMANENT(.vmkf_no_soft_limit = true),
++		    VM_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_NONE,
++		    VM_INHERIT_DEFAULT);
++		if (kr != KERN_SUCCESS || addr != bounds[i]) {
++			panic("compressor window: guard insert failed");
++		}
++	}
++#endif
+ 
+ 	kmem_alloc(compressor_map, (vm_offset_t *)(&c_segments),
+ 	    (sizeof(union c_segu) * c_segments_limit),
 diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
 index 03e234d..96f36cc 100644
 --- a/osfmk/vm/vm_compressor_backing_store.c
@@ -105,10 +284,10 @@ index 03e234d..96f36cc 100644
  #define VM_SWAP_SHOULD_DEFRAGMENT()     (((vm_swap_force_defrag == TRUE) || (c_swappedout_sparse_count > (vm_swapfile_total_segs_used / 4))) ? 1 : 0)
 diff --git a/osfmk/vm/vm_compressor_kva_policy.h b/osfmk/vm/vm_compressor_kva_policy.h
 new file mode 100644
-index 0000000..7db98c9
+index 0000000..2488aac
 --- /dev/null
 +++ b/osfmk/vm/vm_compressor_kva_policy.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,128 @@
 +/* SPDX-License-Identifier: APSL-2.0 */
 +/*
 + * Runtime kernel-VA budget policy for compressor_map sizing
@@ -154,13 +333,47 @@ index 0000000..7db98c9
 +	return sum + fixed_overhead;
 +}
 +
-+/* Half of the VA left after the other claims, the same split kmem_add_extra_claims() gives kmem_ptr and kmem_data. */
++/* The maximum buffer spans the offset encoding; also leave room for its guard page. */
++static inline bool
++vm_compressor_kva_valid_segment_buffer(uint32_t buffer, uint64_t page,
++    uint64_t offset_span)
++{
++	return page != 0 && page <= UINT32_MAX &&
++	    (page & (page - 1U)) == 0 && buffer >= page &&
++	    !(buffer & (page - 1U)) && buffer <= offset_span &&
++	    buffer <= UINT32_MAX - page;
++}
++
++/* Segment IDs are segno+1; the all-ones ID belongs to single-value pages. */
 +static inline uint32_t
-+vm_compressor_kva_cap_segments(uint64_t avail_va, uint32_t current_segments,
++vm_compressor_kva_segment_id_cap(uint64_t requested, uint32_t reserved_id,
++    bool explicit_limit)
++{
++	if (reserved_id <= 1 || (explicit_limit && requested >= reserved_id)) {
++		return 0;
++	}
++	return requested >= reserved_id ? reserved_id - 1 : (uint32_t)requested;
++}
++
++/* A zero result cannot describe an active pool. Test before multiplying. */
++static inline uint32_t
++vm_compressor_kva_page_limit(uint32_t segments, uint32_t pages_per_segment,
++    uint32_t multiplier)
++{
++	uint64_t pages = (uint64_t)segments * pages_per_segment;
++	if (!multiplier || pages > UINT32_MAX / multiplier) {
++		return 0;
++	}
++	return (uint32_t)(pages * multiplier);
++}
++
++/* Fit the segment metadata, buffers and fixed scratch into a caller-owned budget. */
++static inline uint32_t
++vm_compressor_kva_cap_segments_to_budget(uint64_t budget, uint32_t current_segments,
 +    uint32_t seg_allocsize, uint32_t entry_size, uint64_t fixed_overhead,
 +    uint64_t map_page_size)
 +{
-+	uint64_t budget = avail_va / 2ULL;
++	uint64_t size;
 +	uint64_t per_seg;
 +	uint64_t est;
 +	uint32_t capped;
@@ -169,8 +382,9 @@ index 0000000..7db98c9
 +	    map_page_size == 0 || (map_page_size & (map_page_size - 1ULL)) != 0) {
 +		return 0;
 +	}
-+	if (vm_compressor_kva_total_size(current_segments, seg_allocsize,
-+	    entry_size, fixed_overhead, map_page_size) <= budget) {
++	size = vm_compressor_kva_total_size(current_segments, seg_allocsize,
++	    entry_size, fixed_overhead, map_page_size);
++	if (size != UINT64_MAX && size <= budget) {
 +		return current_segments;
 +	}
 +	if (budget <= fixed_overhead) {
@@ -179,19 +393,33 @@ index 0000000..7db98c9
 +	per_seg = (uint64_t)seg_allocsize + (uint64_t)entry_size;
 +	est = (budget - fixed_overhead) / per_seg;
 +	capped = (est > (uint64_t)current_segments) ? current_segments : (uint32_t)est;
-+	while (capped > 0 && vm_compressor_kva_total_size(capped, seg_allocsize,
-+	    entry_size, fixed_overhead, map_page_size) > budget) {
++	while (capped > 0) {
++		size = vm_compressor_kva_total_size(capped, seg_allocsize,
++		    entry_size, fixed_overhead, map_page_size);
++		if (size != UINT64_MAX && size <= budget) {
++			break;
++		}
 +		capped--;
 +	}
 +	return capped;
 +}
 +
++/* Half of the VA left after the other claims, the existing ordinary-heap split. */
++static inline uint32_t
++vm_compressor_kva_cap_segments(uint64_t avail_va, uint32_t current_segments,
++    uint32_t seg_allocsize, uint32_t entry_size, uint64_t fixed_overhead,
++    uint64_t map_page_size)
++{
++	return vm_compressor_kva_cap_segments_to_budget(avail_va / 2ULL,
++	    current_segments, seg_allocsize, entry_size, fixed_overhead,
++	    map_page_size);
++}
++
 +#endif /* _VM_VM_COMPRESSOR_KVA_POLICY_H_ */
 diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
-index 7afe53d..39828da 100644
 --- a/osfmk/vm/vm_compressor_xnu.h
 +++ b/osfmk/vm/vm_compressor_xnu.h
-@@ -442,6 +442,9 @@ extern void vm_compressor_kdp_teardown(void);
+@@ -442,6 +442,9 @@
  
  #if !XNU_TARGET_OS_OSX
  #define COMPRESSOR_FREE_RESERVED_LIMIT          28
@@ -201,11 +429,17 @@ index 7afe53d..39828da 100644
  #else /* !XNU_TARGET_OS_OSX */
  #define COMPRESSOR_FREE_RESERVED_LIMIT          128
  #endif /* !XNU_TARGET_OS_OSX */
-@@ -586,6 +589,7 @@ extern bool vm_compressor_swapout_conditions_met(void);
+@@ -586,6 +589,13 @@
  extern bool vm_compressor_low_on_space(void);
  extern bool vm_compressor_compressed_pages_nearing_limit(void);
  extern bool vm_compressor_out_of_space(void);
 +extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t avail_va);
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++extern bool arm_vm_compressor_window(vm_map_address_t cursor, vm_map_address_t *lo,
++    vm_map_address_t *hi);
++extern struct mach_vm_range compressor_kva_window;
++extern void vm_compressor_check_reservation(bool seal);
++#endif
  
  #if HAS_MTE
  // number of tagged pages ever sent to the compressor

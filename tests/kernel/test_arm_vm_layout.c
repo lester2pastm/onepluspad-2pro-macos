@@ -117,6 +117,68 @@ test_compressor_limit(void)
 	assert(segments < 1u << 21);    // c_slot_mapping.s_cseg
 }
 
+#define ROOT_ENTRIES 512
+#define DESC_VALID_TABLE 3ULL
+#define DESC_ADDR 0x0000fffffffff000ULL
+#define DESC_ATTRS ((1ULL << 59) | (1ULL << 60) | (1ULL << 61) | DESC_VALID_TABLE)
+static uint64_t root[ROOT_ENTRIES], saved[64], children[64][ROOT_ENTRIES];
+static const uint64_t *
+read_l2(uint64_t pa, void *unused)
+{
+	(void)unused;
+	assert(pa >= KiB(4) && pa <= KiB(4) * 64);
+	return children[(pa >> 12) - 1];
+}
+
+static bool
+suffix(uint64_t boot, uint64_t cursor, uint64_t outside, uint64_t *lo, uint64_t *hi)
+{
+	return arm_vm_compressor_suffix(VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS,
+	    cursor, boot, outside, ARM_TT_L1_SIZE, ROOT_ENTRIES, root, saved, DESC_ADDR,
+	    DESC_VALID_TABLE, DESC_ATTRS, read_l2, NULL, lo, hi);
+}
+
+static void
+test_dedicated_window(void)
+{
+	const uint64_t panel = 3392ULL * 2400 * 4;
+	const uint64_t base = VM_MIN_KERNEL_ADDRESS;
+	const uint64_t top = LOW_GLOBAL_BASE_ADDRESS;
+	const unsigned int first = (unsigned int)((base / ARM_TT_L1_SIZE) % ROOT_ENTRIES);
+	for (unsigned int i = 0; i < 64; i++) {
+		root[first + i] = saved[i] = (KiB(4) * (i + 1)) | DESC_ATTRS;
+	}
+	const uint64_t boot = boot_end(GiB(14), panel);
+	for (uint64_t outside_gib = 0; outside_gib <= 4; outside_gib++) {
+		uint64_t lo, hi;
+		const uint64_t outside = top - GiB(outside_gib);
+		assert(suffix(boot, boot, outside, &lo, &hi));
+		assert(hi == outside && hi - lo == GiB(47 - outside_gib));
+		uint32_t n = vm_compressor_kva_cap_segments_to_budget(hi - lo - KiB(4) * 513,
+		    (uint32_t)(GiB(64) / KiB(68)), KiB(68), 8, KiB(64), KiB(4));
+		assert(n > 662000 && n < 725000);
+
+		unsigned int i = (unsigned int)((outside - base) / ARM_TT_L1_SIZE) - 1;
+		/* Every position of the last L2 table must be checked. */
+		for (unsigned int j = 0; j < ROOT_ENTRIES; j++) {
+			children[i][j] = 0x400;
+			assert(!suffix(boot, boot, outside, &lo, &hi));
+			children[i][j] = 0;
+		}
+		root[0] = saved[i]; /* root alias outside candidate */
+		assert(!suffix(boot, boot, outside, &lo, &hi));
+		root[0] = 0;
+		root[first + i] ^= 1ULL << 61;
+		assert(!suffix(boot, boot, outside, &lo, &hi));
+		root[first + i] = saved[i];
+		root[first + i] = 0;
+		assert(!suffix(boot, boot, outside, &lo, &hi));
+		root[first + i] = saved[i];
+		assert(suffix(boot, boot + GiB(1), outside, &lo, &hi));
+		assert(hi - lo == GiB(46 - outside_gib));
+	}
+}
+
 int
 main(void)
 {
@@ -125,5 +187,6 @@ main(void)
 	test_outside_aperture();
 	test_memory_sizes();
 	test_compressor_limit();
+	test_dedicated_window();
 	return 0;
 }

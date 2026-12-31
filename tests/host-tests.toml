@@ -1702,6 +1702,11 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-compressor-window-startup"
+paths = ["kernel/patches/xnu-12377.121.6/", "tests/kernel/test_compressor_window_startup.py"]
+run = "python3 tests/kernel/test_compressor_window_startup.py --patches kernel/patches/xnu-12377.121.6/local"
+
+[[test]]
 name = "kernel-fault-range"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/vm-16-KiB-pages-for-programs-on-a-kernel-of-4-KiB-pages.patch",
